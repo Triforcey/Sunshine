@@ -1471,6 +1471,44 @@ namespace video {
     LIMITED_GOP_SIZE | PARALLEL_ENCODING | NO_RC_BUF_LIMIT
   };
 
+  /**
+   * @brief V4L2 M2M stateful encoders (e.g. the X1E iris VPU).
+   *
+   * FFmpeg's v4l2m2m wrappers probe video nodes themselves for codec
+   * capability, so no device-path plumbing is needed. The X1E's iris encoder
+   * consumes NV12; the software conversion in the encode device supplies it
+   * until a dmabuf-import path replaces the copy.
+   */
+  encoder_t v4l2m2m {
+    "v4l2m2m"sv,
+    std::make_unique<encoder_platform_formats_avcodec>(
+      AV_HWDEVICE_TYPE_NONE,
+      AV_HWDEVICE_TYPE_NONE,
+      AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NV12,
+      AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NONE,
+      nullptr
+    ),
+    {},  // AV1 — not exposed by the iris driver yet
+    {},  // HEVC — driver maturity on the X1E is unknown; keep out of the first path
+    {
+      // Common options
+      {},
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "h264_v4l2m2m"s,
+      {},  // capabilities
+    },
+    {},  // MPEG-2
+    {},  // H.263+
+    H264_ONLY | PARALLEL_ENCODING  // flags
+  };
+
   #ifdef SUNSHINE_BUILD_VULKAN
   encoder_t vulkan {
     "vulkan"sv,
@@ -1614,6 +1652,7 @@ namespace video {
     &vulkan,
   #endif
     &vaapi,
+    &v4l2m2m,
 #endif
 #ifdef __APPLE__
     &videotoolbox,
