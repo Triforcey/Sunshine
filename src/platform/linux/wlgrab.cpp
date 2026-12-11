@@ -495,7 +495,7 @@ namespace wl {
       if (request != screencopy_request_e::keep) {
         dmabuf.with_damage = request == screencopy_request_e::copy_with_damage;
         requested_cursor = cursor;
-        dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, &interface.supported_modifiers, interface.shm_interface, output, cursor, encoder_modifiers, prefer_linear_capture);
+        dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, &interface.supported_modifiers, interface.shm_interface, output, cursor, encoder_modifiers, prefer_linear_capture, mem_type == platf::mem_type_e::cuda && prefer_linear_capture);
       }
       do {
         auto remaining_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to - std::chrono::steady_clock::now());
@@ -514,6 +514,10 @@ namespace wl {
         dmabuf.status == dmabuf_t::REINIT ||
         capture_needs_reinit(current_frame->sd.width, current_frame->sd.height, width, height, monitor->viewport.transform, transform)
       ) {
+        BOOST_LOG(warning) << "[wlgrab] Reinitializing capture: dmabuf_status="sv << (int) dmabuf.status
+                           << ", frame "sv << current_frame->sd.width << 'x' << current_frame->sd.height
+                           << " (is_shm "sv << current_frame->is_shm << "), display "sv << width << 'x' << height
+                           << ", transforms output="sv << monitor->viewport.transform << " display="sv << transform;
         return platf::capture_e::reinit;
       }
 

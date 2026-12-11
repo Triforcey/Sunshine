@@ -338,6 +338,40 @@ namespace wl {
     }
   }
 
+  int dmabuf_t::slot_index(const frame_t *frame) const {
+    return frame == &frames[0] ? 0 : 1;
+  }
+
+  void dmabuf_t::destroy_pooled_buffer(std::size_t slot) {
+    auto &pooled = pooled_buffers[slot];
+    if (pooled.buffer) {
+      wl_buffer_destroy(pooled.buffer);
+      pooled.buffer = nullptr;
+    }
+    if (pooled.bo) {
+      gbm_bo_destroy(pooled.bo);
+      pooled.bo = nullptr;
+    }
+    pooled.plane_count = 0;
+    for (auto &fd : pooled.sd.fds) {
+      if (fd >= 0) {
+        close(fd);
+
+        fd = -1;
+      }
+    }
+
+    // The frame slot aliases the pool's descriptors; drop its references too.
+    frames[slot].sd.fds.fill(-1);
+    pooled_slots[slot] = false;
+  }
+
+  void dmabuf_t::cleanup_pooled_buffers() {
+    for (auto slot = std::size_t {0}; slot < pooled_buffers.size(); ++slot) {
+      destroy_pooled_buffer(slot);
+    }
+  }
+
   std::map<std::uint32_t, std::vector<std::uint64_t>> intersect_modifiers(
     const std::map<std::uint32_t, std::vector<std::uint64_t>> &compositor_modifiers,
     const std::map<std::uint32_t, std::vector<std::uint64_t>> &encoder_modifiers
@@ -548,13 +582,15 @@ namespace wl {
     wl_output *output,
     bool blend_cursor,
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_formats_in,
-    bool prefer_linear_copy_in
+    bool prefer_linear_copy_in,
+    bool pool_capture_in
   ) {
     capture_context = {screencopy_manager, output, blend_cursor};
     dmabuf_interface = dmabuf_interface_in;
     supported_modifiers = compositor_formats_in;
     encoder_modifiers = encoder_formats_in;
     prefer_linear_copy = prefer_linear_copy_in;
+    pool_capture = pool_capture_in;
     shm.interface = shm_interface_in;
     // Reset state
     shm_info.supported = false;
@@ -579,6 +615,7 @@ namespace wl {
   dmabuf_t::~dmabuf_t() {
     cleanup_gbm();
     destroy_shm();
+    cleanup_pooled_buffers();
 
     for (auto &frame : frames) {
       frame.destroy();
@@ -653,65 +690,135 @@ namespace wl {
       return false;
     }
 
+    auto next_frame = get_next_frame();
+    const auto slot = static_cast<std::size_t>(slot_index(next_frame));
+
+    // Linear copy buffers are pooled per frame slot when the consumer copies
+    // the pixels out synchronously before the next request is made (the
+    // cross-GPU CUDA bridge): reusing the slot's allocation is safe and keeps a
+    // stream from allocating, exporting, importing and releasing a fresh
+    // buffer every frame. The VA-API VRAM path also wants linear buffers, but
+    // its encoder consumes them asynchronously and takes fd ownership from
+    // the handed-off frame, so it keeps per-frame allocations.
+    pooled_buffer_t *pooled = pool_capture ? &pooled_buffers[slot] : nullptr;
+    egl::surface_descriptor_t *staged_sd = &next_frame->sd;
+    if (pooled) {
+      if (pooled->bo && !pooled->matches(dmabuf_info.format, dmabuf_info.width, dmabuf_info.height)) {
+        // The compositor changed the capture geometry; the pooled buffer is stale.
+        destroy_pooled_buffer(slot);
+      }
+      if (pooled->bo) {
+        pooled_slots[slot] = true;
+        staged_sd = &pooled->sd;
+        next_frame->sd = pooled->sd;
+        if (pooled->buffer) {
+          // Copy into the buffer the compositor already imported.
+          if (with_damage) {
+            zwlr_screencopy_frame_v1_copy_with_damage(frame, pooled->buffer);
+          } else {
+            zwlr_screencopy_frame_v1_copy(frame, pooled->buffer);
+          }
+          pending_copy = frame;
+          return true;
+        }
+        // The allocation and its descriptors are reused; only the compositor
+        // buffer is still missing and is created by the params path below.
+      }
+    }
+
     // Create GBM buffer - prefer encoder-intersected modifiers when available
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *modifiers_to_use = encoder_modifiers ? encoder_modifiers : supported_modifiers;
     const auto *advertised = find_advertised_modifiers(modifiers_to_use, dmabuf_info.format);
-    if (should_attempt_linear_copy(prefer_linear_copy, {})) {
+    struct gbm_bo **target_bo = pooled ? &pooled->bo : &current_bo;
+    if (pooled && should_attempt_linear_copy(prefer_linear_copy, {})) {
       // Prefer a linear capture buffer. gbm never advertises
       // DRM_FORMAT_MOD_LINEAR in dmabuf feedback, so the attempt must not be
       // gated on the advertised list: vendor-tiled (e.g. UBWC) buffers are
       // import-hostile for cross-GPU encode, and a linear buffer keeps the
       // capture path independent of compositor-advertised modifiers.
       constexpr std::uint64_t linear_modifier = DRM_FORMAT_MOD_LINEAR;
-      current_bo = gbm_bo_create_with_modifiers2(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &linear_modifier, 1, GBM_BO_USE_RENDERING);
-      if (!current_bo) {
+      pooled->bo = gbm_bo_create_with_modifiers2(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &linear_modifier, 1, GBM_BO_USE_RENDERING);
+      if (!pooled->bo) {
         BOOST_LOG(debug) << "Linear modifier allocation failed, trying GBM_BO_USE_LINEAR"sv;
-        current_bo = gbm_bo_create(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+        pooled->bo = gbm_bo_create(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
       }
-      if (current_bo) {
+      if (pooled->bo) {
         BOOST_LOG(info) << "[hl-dev] linear capture buffer allocated"sv;
       } else {
         BOOST_LOG(debug) << "Linear capture unavailable, falling back to advertised/compositor modifiers"sv;
       }
     }
-    if (!current_bo && advertised) {
-      current_bo = gbm_bo_create_with_modifiers2(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, advertised->data(), advertised->size(), GBM_BO_USE_RENDERING);
+    if (!*target_bo && advertised) {
+      *target_bo = gbm_bo_create_with_modifiers2(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, advertised->data(), advertised->size(), GBM_BO_USE_RENDERING);
     }
 
-    if (!current_bo) {
-      current_bo = gbm_bo_create(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+    if (!*target_bo) {
+      *target_bo = gbm_bo_create(gbm.get(), dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
     }
 
-    if (!current_bo) {
+    if (!*target_bo) {
       BOOST_LOG(error) << "Failed to create GBM buffer"sv;
       return false;
     }
+    if (pooled) {
+      pooled->format = dmabuf_info.format;
+      pooled->width = dmabuf_info.width;
+      pooled->height = dmabuf_info.height;
+    }
 
     // Export every memory plane into the surface descriptor
-    auto next_frame = get_next_frame();
-    const auto plane_count = export_gbm_bo_planes(current_bo, *next_frame, gbm_bo_accessors);
-    if (!plane_count.has_value()) {
-      gbm_bo_destroy(current_bo);
-      current_bo = nullptr;
-      return false;
+    std::uint32_t plane_count = 0;
+    if (pooled) {
+      if (pooled->plane_count == 0) {
+        // Export the pooled allocation once; the pool owns the descriptors.
+        frame_t staging_frame;
+        auto exported = export_gbm_bo_planes(pooled->bo, staging_frame, gbm_bo_accessors);
+        if (!exported.has_value()) {
+          destroy_pooled_buffer(slot);
+          return false;
+        }
+        pooled->sd = staging_frame.sd;
+        // export_gbm_bo_planes fills fds/pitches/offsets/modifier; the geometry
+        // and format come from the compositor's announcement for this request.
+        pooled->sd.width = dmabuf_info.width;
+        pooled->sd.height = dmabuf_info.height;
+        pooled->sd.fourcc = dmabuf_info.format;
+        pooled->plane_count = *exported;
+      }
+      plane_count = pooled->plane_count;
+      staged_sd = &pooled->sd;
+      next_frame->sd = pooled->sd;
+      pooled_slots[slot] = true;
+    } else {
+      auto exported = export_gbm_bo_planes(current_bo, *next_frame, gbm_bo_accessors);
+      if (!exported.has_value()) {
+        gbm_bo_destroy(current_bo);
+        current_bo = nullptr;
+        return false;
+      }
+      plane_count = *exported;
     }
 
     // Create linux-dmabuf buffer
     auto params = zwp_linux_dmabuf_v1_create_params(dmabuf_interface);
-    for (std::uint32_t plane = 0; plane < *plane_count; ++plane) {
+    for (std::uint32_t plane = 0; plane < plane_count; ++plane) {
       zwp_linux_buffer_params_v1_add(
         params,
-        next_frame->sd.fds[plane],
+        staged_sd->fds[plane],
         plane,
-        next_frame->sd.offsets[plane],
-        next_frame->sd.pitches[plane],
-        next_frame->sd.modifier >> 32,
-        next_frame->sd.modifier & 0xffffffff
+        staged_sd->offsets[plane],
+        staged_sd->pitches[plane],
+        staged_sd->modifier >> 32,
+        staged_sd->modifier & 0xffffffff
       );
     }
 
     // Add listener for buffer creation
     zwp_linux_buffer_params_v1_add_listener(params, &params_listener, frame);
+
+    if (pooled) {
+      pending_pool_slot = static_cast<int>(slot);
+    }
 
     // Create Wayland buffer (async - callback will handle copy)
     zwp_linux_buffer_params_v1_create(params, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, 0);
@@ -767,11 +874,28 @@ namespace wl {
     auto frame = static_cast<zwlr_screencopy_frame_v1 *>(data);
     auto self = static_cast<dmabuf_t *>(zwlr_screencopy_frame_v1_get_user_data(frame));
 
+    // Start the actual copy
+    zwp_linux_buffer_params_v1_destroy(params);
+
+    if (self->pending_pool_slot >= 0) {
+      // The compositor buffer belongs to the pooled allocation, which owns and
+      // reuses it across frames; only the copy is issued here.
+      auto &pooled = self->pooled_buffers[static_cast<std::size_t>(self->pending_pool_slot)];
+      pooled.buffer = buffer;
+      self->pending_pool_slot = -1;
+
+      if (self->with_damage) {
+        zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer);
+      } else {
+        zwlr_screencopy_frame_v1_copy(frame, buffer);
+      }
+      self->pending_copy = frame;
+      return;
+    }
+
     // Store for cleanup
     self->current_wl_buffer = buffer;
 
-    // Start the actual copy
-    zwp_linux_buffer_params_v1_destroy(params);
     if (self->with_damage) {
       zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer);
     } else {
@@ -790,7 +914,13 @@ namespace wl {
 
     BOOST_LOG(error) << "[wayland] Failed to create buffer from params"sv;
     self->cleanup_gbm();
-    self->get_next_frame()->destroy();
+    if (self->pending_pool_slot >= 0) {
+      // The compositor rejected this pooled buffer's import; retrying it would loop.
+      self->destroy_pooled_buffer(static_cast<std::size_t>(self->pending_pool_slot));
+      self->pending_pool_slot = -1;
+    } else {
+      self->get_next_frame()->destroy();
+    }
 
     // The compositor rejected our DMA-BUF; retrying it would loop, so take the SHM path
     self->gbm_failed = true;
@@ -812,8 +942,12 @@ namespace wl {
     std::uint32_t tv_sec_lo,
     std::uint32_t tv_nsec
   ) {
-    // Frame is ready for use, GBM buffer now contains screen content
-    current_frame->destroy();
+    // Frame is ready for use, GBM buffer now contains screen content.
+    // A pooled slot's descriptors alias its pooled buffer, which stays open for
+    // reuse, so only unpooled slots release their descriptors here.
+    if (!pooled_slots[static_cast<std::size_t>(slot_index(current_frame))]) {
+      current_frame->destroy();
+    }
     current_frame = get_next_frame();
 
     std::uint64_t sec = (std::uint64_t(tv_sec_hi) << 32) | tv_sec_lo;
@@ -857,13 +991,16 @@ namespace wl {
   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
     BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
 
-    const bool retry_shm = pending_copy == frame && current_wl_buffer && !shm.active && !gbm_failed && shm_info.supported && shm.interface;
+    const auto staged_slot = static_cast<std::size_t>(slot_index(get_next_frame()));
+    const bool has_copy_buffer = current_wl_buffer || (pooled_slots[staged_slot] && pooled_buffers[staged_slot].buffer);
+    const bool retry_shm = pending_copy == frame && has_copy_buffer && !shm.active && !gbm_failed && shm_info.supported && shm.interface;
 
     // Clean up resources
     cleanup_gbm();
     cleanup_shm();
-    auto next_frame = get_next_frame();
-    next_frame->destroy();
+    if (!pooled_slots[staged_slot]) {
+      get_next_frame()->destroy();
+    }
 
     zwlr_screencopy_frame_v1_destroy(frame);
     pending_copy = nullptr;
@@ -873,7 +1010,7 @@ namespace wl {
       gbm_failed = true;
       with_damage = false;
       BOOST_LOG(warning) << "[wayland] DMA-BUF copy failed, retrying capture with SHM"sv;
-      listen(capture_context.manager, dmabuf_interface, supported_modifiers, shm.interface, capture_context.output, capture_context.blend_cursor, encoder_modifiers, prefer_linear_copy);
+      listen(capture_context.manager, dmabuf_interface, supported_modifiers, shm.interface, capture_context.output, capture_context.blend_cursor, encoder_modifiers, prefer_linear_copy, pool_capture);
       return;
     }
     status = REINIT;
@@ -890,7 +1027,9 @@ namespace wl {
     // Same as a failed copy: the buffer the compositor was to fill is not needed anymore
     cleanup_gbm();
     cleanup_shm();
-    get_next_frame()->destroy();
+    if (!pooled_slots[static_cast<std::size_t>(slot_index(get_next_frame()))]) {
+      get_next_frame()->destroy();
+    }
 
     status = READY;
     return true;

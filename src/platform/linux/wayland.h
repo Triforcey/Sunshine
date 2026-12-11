@@ -448,6 +448,40 @@ namespace wl {
   std::optional<std::uint32_t> export_gbm_bo_planes(gbm_bo *bo, frame_t &frame, const gbm_bo_accessors_t &accessors);
 
   /**
+   * @brief Persistent capture buffer reused across screencopy frames.
+   *
+   * Linear copy buffers are allocated once per frame slot instead of per frame:
+   * the GBM allocation, its exported DMA-BUF descriptors, and the compositor
+   * buffer created from them all stay alive until the capture geometry changes.
+   */
+  struct pooled_buffer_t {
+    pooled_buffer_t() {
+      // File descriptors aren't open
+      sd.fds.fill(-1);
+    }
+
+    struct gbm_bo *bo {nullptr};  ///< GBM allocation serving this slot's captures.
+    egl::surface_descriptor_t sd;  ///< DMA-BUF descriptors exported from `bo`, owned by the pool.
+    struct wl_buffer *buffer {nullptr};  ///< Compositor buffer imported from `sd`.
+    std::uint32_t plane_count {0};  ///< Planes exported into `sd`, or zero when the descriptors are not exported yet.
+    std::uint32_t format {0};  ///< DRM pixel format the buffer was allocated for.
+    std::uint32_t width {0};  ///< Buffer width in pixels.
+    std::uint32_t height {0};  ///< Buffer height in pixels.
+
+    /**
+     * @brief Whether the pooled buffer can serve a capture of the requested geometry.
+     *
+     * @param requested_format DRM pixel format the compositor advertised.
+     * @param requested_width Capture width in pixels.
+     * @param requested_height Capture height in pixels.
+     * @return `true` when the pooled allocation matches and may be reused.
+     */
+    bool matches(std::uint32_t requested_format, std::uint32_t requested_width, std::uint32_t requested_height) const {
+      return bo && format == requested_format && width == requested_width && height == requested_height;
+    }
+  };
+
+  /**
    * @brief Listener state for Wayland screencopy frames backed by DMA-BUFs.
    */
   class dmabuf_t {
@@ -480,8 +514,9 @@ namespace wl {
      * @param blend_cursor Whether the compositor should include the cursor in the frame.
      * @param encoder_formats_in Optional modifiers supported by the encoder for format intersection.
      * @param prefer_linear_copy_in Allocate linear copy buffers for cross-GPU encode import.
+     * @param pool_capture_in Reuse the linear copy buffers across frames; only valid when the consumer copies out synchronously.
      */
-    void listen(zwlr_screencopy_manager_v1 *screencopy_manager, zwp_linux_dmabuf_v1 *dmabuf_interface_in, const std::map<std::uint32_t, std::vector<std::uint64_t>> *compositor_formats_in, wl_shm *shm_interface_in, wl_output *output, bool blend_cursor = false, const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_formats_in = nullptr, bool prefer_linear_copy_in = false);
+    void listen(zwlr_screencopy_manager_v1 *screencopy_manager, zwp_linux_dmabuf_v1 *dmabuf_interface_in, const std::map<std::uint32_t, std::vector<std::uint64_t>> *compositor_formats_in, wl_shm *shm_interface_in, wl_output *output, bool blend_cursor = false, const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_formats_in = nullptr, bool prefer_linear_copy_in = false, bool pool_capture_in = false);
     /**
      * @brief Store the Wayland buffer created for a DMA-BUF parameter request.
      *
@@ -589,6 +624,23 @@ namespace wl {
     bool init_shm(std::size_t size);
     void cleanup_shm();
     void destroy_shm();
+    /**
+     * @brief Resolve the frame slot a descriptor belongs to.
+     *
+     * @param frame Frame descriptor of the double-buffered pair.
+     * @return Zero-based index of the slot within `frames`.
+     */
+    int slot_index(const frame_t *frame) const;
+    /**
+     * @brief Release a slot's pooled capture buffer and its descriptors.
+     *
+     * @param slot Frame slot whose pooled buffer is released.
+     */
+    void destroy_pooled_buffer(std::size_t slot);
+    /**
+     * @brief Release every slot's pooled capture buffer.
+     */
+    void cleanup_pooled_buffers();
 
     struct {
       zwlr_screencopy_manager_v1 *manager {nullptr};  ///< Non-owning factory for a fresh capture after a terminal copy failure.
@@ -600,6 +652,7 @@ namespace wl {
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *supported_modifiers {nullptr};
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_modifiers {nullptr};  ///< Optional encoder modifiers for intersection.
     bool prefer_linear_copy {false};  ///< Allocate linear copy buffers for cross-GPU encode import.
+    bool pool_capture {false};  ///< Pool the linear buffers across frames; only safe when the consumer copies out synchronously.
     bool gbm_failed {false};  ///< Stay on SHM after DMA-BUF allocation, import or copy fails.
 
     struct {
@@ -622,6 +675,9 @@ namespace wl {
     struct wl_buffer *current_wl_buffer {nullptr};
     zwlr_screencopy_frame_v1 *pending_copy {nullptr};  ///< Request whose copy is asked for and not yet answered.
     bool y_invert {false};
+    std::array<pooled_buffer_t, 2> pooled_buffers {};  ///< Slot-owned persistent capture buffers for linear copy capture.
+    std::array<bool, 2> pooled_slots {};  ///< Whether a slot's staged frame aliases its pooled buffer's descriptors.
+    int pending_pool_slot {-1};  ///< Slot whose pooled compositor buffer is awaiting the creation callback.
 
     struct {
       wl_shm *interface {nullptr};  ///< Non-owning factory for shared-memory buffers.
