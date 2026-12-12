@@ -1301,7 +1301,7 @@ namespace cuda {
                                if (is_yuv444) {
                                  sws.convert_yuv444(textures.yuv444->buf);
                                } else {
-                                 sws.convert_nv12(textures.nv12->buf);
+                                 sws.convert_nv12(textures.nv12->buf, textures.nv12->tex[1]);
                                }
                              }));
     }
