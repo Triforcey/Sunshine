@@ -292,13 +292,23 @@ namespace cbs {
     if (codec_id == AV_CODEC_ID_H264) {
       auto h264 = (CodedBitstreamH264Context *) ctx->priv_data;
 
-      if (!h264->active_sps->vui_parameters_present_flag) {
+      // The active SPS is only set once a PPS or slice references it. A
+      // header-only packet (FFmpeg's V4L2 M2M wrapper forces separate header
+      // mode, so the X1E's iris encoder leads with an unactivated SPS) leaves
+      // it null; report no VUI rather than crashing.
+      if (!h264->active_sps) {
         return false;
       }
 
-      return true;
+      return h264->active_sps->vui_parameters_present_flag;
     }
 
-    return ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps->vui_parameters_present_flag;
+    auto h265 = (CodedBitstreamH265Context *) ctx->priv_data;
+
+    if (!h265->active_sps) {
+      return false;
+    }
+
+    return h265->active_sps->vui_parameters_present_flag;
   }
 }  // namespace cbs
