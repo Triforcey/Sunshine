@@ -175,6 +175,8 @@ namespace platf::v4l2m2m {
       fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
       fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
       fmt.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709;
+      fmt.fmt.pix_mp.quantization = V4L2_QUANTIZATION_FULL_RANGE;
+      fmt.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_709;
       if (xioctl(fd, VIDIOC_S_FMT, &fmt)) {
         BOOST_LOG(error) << "[v4l2m2m] OUTPUT S_FMT failed"sv;
         return -1;
