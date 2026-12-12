@@ -78,7 +78,7 @@ TEST_P(CodedBitstreamTest, RewrittenParameterSetsRetainValidVuiMetadata) {
   util::safe_ptr<AVPacket, &release_packet> packet {av_packet_alloc()};
   ASSERT_NE(packet.get(), nullptr);
   ASSERT_EQ(avcodec_receive_packet(context.get(), packet.get()), 0);
-  ASSERT_TRUE(cbs::validate_sps(packet.get(), codec_id));
+  ASSERT_TRUE(cbs::validate_sps(packet.get(), codec_id, false));
 
   const std::vector<std::uint8_t> original_packet(packet->data, packet->data + packet->size);
   std::vector<std::uint8_t> rewritten(packet->data, packet->data + packet->size);
@@ -110,7 +110,7 @@ TEST_P(CodedBitstreamTest, RewrittenParameterSetsRetainValidVuiMetadata) {
   ASSERT_NE(rewritten_packet.get(), nullptr);
   ASSERT_EQ(av_new_packet(rewritten_packet.get(), static_cast<int>(rewritten.size())), 0);
   std::ranges::copy(rewritten, rewritten_packet->data);
-  EXPECT_TRUE(cbs::validate_sps(rewritten_packet.get(), codec_id));
+  EXPECT_TRUE(cbs::validate_sps(rewritten_packet.get(), codec_id, false));
 }
 
 INSTANTIATE_TEST_SUITE_P(SoftwareCodecs, CodedBitstreamTest, testing::Values(AV_CODEC_ID_H264, AV_CODEC_ID_HEVC));

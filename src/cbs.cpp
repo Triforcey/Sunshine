@@ -173,6 +173,12 @@ namespace cbs {
     vui.transfer_characteristics = avctx->color_trc;
     vui.matrix_coefficients = avctx->colorspace;
 
+    BOOST_LOG(info) << "[cbs] SPS VUI rewrite: full_range="sv << vui.video_full_range_flag
+                    << " matrix="sv << vui.matrix_coefficients
+                    << " primaries="sv << vui.colour_primaries
+                    << " trc="sv << vui.transfer_characteristics
+                    << " (ctx color_range="sv << avctx->color_range << ')';
+
     vui.low_delay_hrd_flag = 1 - vui.fixed_frame_rate_flag;
 
     vui.bitstream_restriction_flag = 1;
@@ -273,7 +279,7 @@ namespace cbs {
    * @param codec_id FFmpeg codec identifier; expected to be AV_CODEC_ID_H264 or AV_CODEC_ID_H265.
    * @return `true` when the packet's active SPS advertises VUI parameters.
    */
-  bool validate_sps(const AVPacket *packet, int codec_id) {
+  bool validate_sps(const AVPacket *packet, int codec_id, bool expect_full_range) {
     cbs::ctx_t ctx;
     if (ff_cbs_init(&ctx, (AVCodecID) codec_id, nullptr)) {
       return false;
@@ -296,9 +302,21 @@ namespace cbs {
         return false;
       }
 
+      // The VUI must also declare the range the session negotiated — a
+      // present-but-limited VUI over full-range content decodes as
+      // over-contrasted. A mismatch fails the capability and the fork
+      // injects its own SPS with the correct VUI.
+      if (h264->active_sps->vui.video_full_range_flag != expect_full_range) {
+        return false;
+      }
+
       return true;
     }
 
-    return ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps->vui_parameters_present_flag;
+    auto h265 = (CodedBitstreamH265Context *) ctx->priv_data;
+    if (!h265->active_sps->vui_parameters_present_flag) {
+      return false;
+    }
+    return h265->active_sps->vui.video_full_range_flag == expect_full_range;
   }
 }  // namespace cbs

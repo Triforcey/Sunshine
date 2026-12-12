@@ -1147,6 +1147,9 @@ namespace egl {
       return -1;
     }
 
+    BOOST_LOG(info) << "[sws] conversion vectors: range_y=["sv << color_p->range_y[0] << ',' << color_p->range_y[1]
+                    << "] range_uv=["sv << color_p->range_uv[0] << ',' << color_p->range_uv[1] << ']';
+
     sws.color_matrix = std::move(*color_matrix);
 
     sws.tex = std::move(tex);

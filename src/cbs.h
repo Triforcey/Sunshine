@@ -59,5 +59,5 @@ namespace cbs {
    * @param codec_id FFmpeg codec identifier; expected to be AV_CODEC_ID_H264 or AV_CODEC_ID_H265.
    * @return `true` when the packet's active SPS advertises VUI parameters.
    */
-  bool validate_sps(const AVPacket *packet, int codec_id);
+  bool validate_sps(const AVPacket *packet, int codec_id, bool expect_full_range);
 }  // namespace cbs
