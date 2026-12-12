@@ -528,6 +528,10 @@ namespace va {
    */
   class va_vram_t: public va_t {
   public:
+    std::uint64_t stat_frames = 0;  ///< Frames aggregated into the current per-frame stat window.
+    std::uint64_t stat_import_us = 0;  ///< Microseconds spent importing capture DMA-BUFs in the window.
+    std::uint64_t stat_convert_us = 0;  ///< Microseconds spent in the EGL NV12 conversion in the window.
+
     /**
      * @brief Convert a captured VAAPI frame into GPU encoder input.
      *
@@ -536,6 +540,8 @@ namespace va {
      */
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
+
+      auto stat_t0 = std::chrono::steady_clock::now();
 
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
@@ -554,9 +560,26 @@ namespace va {
         rgb = std::move(*rgb_opt);
       }
 
+      auto stat_t1 = std::chrono::steady_clock::now();
+
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0], false);
 
       sws.convert_nv12(nv12->buf);
+
+      auto stat_t2 = std::chrono::steady_clock::now();
+
+      // One line per ~2 s at 60 fps: the per-frame cost split between the
+      // capture DMA-BUF import and the NV12 conversion — the EGL re-import
+      // happens for every frame and is the suspected fps cost on the X1E.
+      stat_import_us += std::chrono::duration_cast<std::chrono::microseconds>(stat_t1 - stat_t0).count();
+      stat_convert_us += std::chrono::duration_cast<std::chrono::microseconds>(stat_t2 - stat_t1).count();
+      if (++stat_frames >= 120) {
+        BOOST_LOG(info) << "[vaapi] per-frame µs: import="sv << (stat_import_us / stat_frames) << " convert="sv << (stat_convert_us / stat_frames) << " total="sv << ((stat_import_us + stat_convert_us) / stat_frames);
+        stat_frames = 0;
+        stat_import_us = 0;
+        stat_convert_us = 0;
+      }
+
       return 0;
     }
 
