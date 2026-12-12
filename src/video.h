@@ -45,6 +45,52 @@ namespace video {
   constexpr int VIDEO_FORMAT_COUNT = format_h263p + 1;  ///< Number of supported wire codec identifiers.
 
   /**
+   * @brief Detect an IDR frame in an Annex-B NAL stream by parsing NAL types.
+   *
+   * Some V4L2 M2M drivers do not set V4L2_BUF_FLAG_KEYFRAME on encoded
+   * keyframes (the X1E's iris encoder among them), so a packet's key flag
+   * alone can miss a real IDR frame. H.264 IDR frames start with NAL type 5
+   * and HEVC IDR frames with NAL types 19 and 20; start-code emulation
+   * prevention guarantees the 3-byte start code cannot appear inside a NAL.
+   *
+   * @param data Encoded Annex-B byte stream.
+   * @param size Byte count of the stream.
+   * @param video_format Sunshine video format selecting the NAL parser.
+   * @return True when the stream contains an IDR NAL unit.
+   */
+  inline bool idr_in_nal_stream(const std::uint8_t *data, std::size_t size, int video_format) {
+    if (!data || size < 4) {
+      return false;
+    }
+
+    if (video_format == format_hevc) {
+      // HEVC NAL type occupies bits 6-1 of the first header byte.
+      for (std::size_t i = 0; i + 3 < size; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+          auto type = (data[i + 3] >> 1) & 0x3f;
+          if (type == 19 || type == 20) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    if (video_format == format_h264) {
+      for (std::size_t i = 0; i + 3 < size; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 0x1f) == 5) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    return false;
+  }
+
+  /**
    * @brief Encoding configuration requested by a remote client.
    */
   struct config_t {

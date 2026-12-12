@@ -3387,40 +3387,36 @@ namespace video {
 
     // Some encoders lead their stream with codec headers as a separate packet
     // before the first IDR frame — FFmpeg's V4L2 M2M wrapper forces separate
-    // header mode, and the X1E's iris encoder follows it. Validate SPS on the
-    // first packet (where the headers live either way), then scan a small
-    // window for the IDR instead of demanding it in the very first packet.
-    // Encoders that join headers with the IDR still pass on the first one.
+    // header mode, and the X1E's iris encoder follows it. Others do not set
+    // the packet key flag on encoded keyframes at all, so the IDR is located
+    // by NAL content as well as by packet flags. Encoders that join headers
+    // with a flagged IDR still pass on the first packet.
     constexpr auto idr_scan_limit = 4;
 
-    auto packet = packets->pop();
-    if (!packet->is_idr()) {
-      bool idr_found = false;
-      for (int scanned = 1; scanned < idr_scan_limit && !idr_found; ++scanned) {
-        while (!packets->peek()) {
-          if (encode(1, *session, packets, nullptr, {})) {
-            return -1;
-          }
-        }
-
-        auto next_packet = packets->pop();
-        if (next_packet->is_idr()) {
-          idr_found = true;
+    auto first_packet = packets->pop();
+    bool idr_found = first_packet->is_idr() || idr_in_nal_stream(first_packet->data(), first_packet->data_size(), config.videoFormat);
+    for (int scanned = 1; scanned < idr_scan_limit && !idr_found; ++scanned) {
+      while (!packets->peek()) {
+        if (encode(1, *session, packets, nullptr, {})) {
+          return -1;
         }
       }
 
-      if (!idr_found) {
-        BOOST_LOG(error) << "First packet was not an IDR frame and none followed within the scan window"sv;
+      auto next_packet = packets->pop();
+      idr_found = next_packet->is_idr() || idr_in_nal_stream(next_packet->data(), next_packet->data_size(), config.videoFormat);
+    }
 
-        return -1;
-      }
+    if (!idr_found) {
+      BOOST_LOG(error) << "No IDR frame found within the first packets"sv;
+
+      return -1;
     }
 
     int flag = 0;
 
     // This check only applies for H.264 and HEVC
     if (config.videoFormat <= 1) {
-      if (auto packet_avcodec = dynamic_cast<packet_raw_avcodec *>(packet.get())) {
+      if (auto packet_avcodec = dynamic_cast<packet_raw_avcodec *>(first_packet.get())) {
         if (cbs::validate_sps(packet_avcodec->av_packet, config.videoFormat ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264)) {
           flag |= VUI_PARAMS;
         }
