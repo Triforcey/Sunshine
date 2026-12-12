@@ -187,6 +187,16 @@ namespace vk {
       return std::nullopt;
     }
 
+    // Adreno's Mesa Vulkan driver has no video-encode support, and probing
+    // its half-initialized context crashes the process through a null entry
+    // point. Fail cleanly for Qualcomm devices before any extension call.
+    VkPhysicalDeviceProperties2 vendor_props = {};
+    vendor_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    vkGetPhysicalDeviceProperties2(vk_ctx->phys_dev, &vendor_props);
+    if (vendor_props.properties.vendorID == 0x5143) {
+      return std::nullopt;
+    }
+
     auto vkGetPhysicalDeviceVideoCapabilitiesKHR_fn = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)
                                                         vk_ctx->get_proc_addr(vk_ctx->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
 
@@ -295,6 +305,12 @@ namespace vk {
     // Try to validate the requested level
     auto vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR_fn = (PFN_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR)
                                                                         vk_ctx->get_proc_addr(vk_ctx->inst, "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR");
+
+    if (!vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR_fn) {
+      // The encode quality-level extension is unavailable on this driver —
+      // fail the probe cleanly instead of calling a null function pointer.
+      return std::nullopt;
+    }
 
     if (vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR_fn) {
       VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR quality_level_info = {};

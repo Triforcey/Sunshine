@@ -1600,26 +1600,6 @@ namespace video {
   };
 #endif
 
-  encoder_t v4l2m2m {
-    "v4l2m2m"sv,
-    std::make_unique<encoder_platform_formats_v4l2m2m>(
-      platf::mem_type_e::vaapi,
-      platf::pix_fmt_e::nv12
-    ),
-    {
-      {
-        // Common options — none; the native path has no avcodec options
-      },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_v4l2m2m"s,
-      {},  // capabilities
-    },
-  };
-
   static const std::vector encoders {
 #ifndef __APPLE__
     &nvenc,
@@ -1634,7 +1614,6 @@ namespace video {
     &vulkan,
   #endif
     &vaapi,
-    &v4l2m2m,
 #endif
 #ifdef __APPLE__
     &videotoolbox,
@@ -2191,48 +2170,6 @@ namespace video {
     return 0;
   }
 
-  int encode_v4l2m2m(int64_t frame_nr, v4l2m2m_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
-    auto encoded_frame = session.encode_frame(frame_nr);
-    if (encoded_frame.data.empty()) {
-      BOOST_LOG(error) << "V4L2 M2M returned empty packet";
-      return -1;
-    }
-
-    auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
-    packet->channel_data = channel_data;
-    packet->frame_timestamp = frame_timestamp;
-    packets->raise(std::move(packet));
-
-    return 0;
-  }
-
-  std::unique_ptr<encode_session_t> make_v4l2m2m_encode_session(const config_t &config, std::unique_ptr<platf::v4l2m2m_encode_device_t> encode_device) {
-    if (!encode_device->init_encoder(config.bitrate, encode_device->colorspace)) {
-      return nullptr;
-    }
-
-    auto session = std::make_unique<v4l2m2m_encode_session_t>();
-    session->encode_device = std::move(encode_device);
-    return session;
-  }
-
-  int v4l2m2m_encode_session_t::convert(platf::img_t &img) {
-    return encode_device->convert(img);
-  }
-
-  void v4l2m2m_encode_session_t::request_idr_frame() {
-    force_idr = true;
-  }
-
-  void v4l2m2m_encode_session_t::request_normal_frame() {
-    force_idr = false;
-  }
-
-  void v4l2m2m_encode_session_t::invalidate_ref_frames(int64_t first_frame, int64_t last_frame) {
-    // H.264 without B-frames: there are no references to invalidate.
-    BOOST_LOG(warning) << "[v4l2m2m] reference invalidation requested but not supported"sv;
-  }
-
   /**
    * @brief Encode one frame through VideoToolbox and queue the resulting packet.
    *
@@ -2275,8 +2212,6 @@ namespace video {
   int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
-    } else if (auto v4l2m2m_session = dynamic_cast<v4l2m2m_encode_session_t *>(&session)) {
-      return encode_v4l2m2m(frame_nr, *v4l2m2m_session, packets, channel_data, frame_timestamp);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
       return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
     } else if (auto vt_session = dynamic_cast<vt_encode_session_t *>(&session)) {
@@ -2742,10 +2677,7 @@ namespace video {
    * @return Constructed encode session object.
    */
   std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
-    if (dynamic_cast<platf::v4l2m2m_encode_device_t *>(encode_device.get())) {
-      auto v4l2m2m_device = std::unique_ptr<platf::v4l2m2m_encode_device_t>(static_cast<platf::v4l2m2m_encode_device_t *>(encode_device.release()));
-      return make_v4l2m2m_encode_session(config, std::move(v4l2m2m_device));
-    } else if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
+    if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
       return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
@@ -2975,9 +2907,7 @@ namespace video {
       BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
     }
 
-    if (dynamic_cast<const encoder_platform_formats_v4l2m2m *>(encoder.platform_formats.get())) {
-      result = disp.make_v4l2m2m_encode_device(pix_fmt);
-    } else if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
+    if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
       result = disp.make_avcodec_encode_device(pix_fmt);
     } else if (dynamic_cast<const encoder_platform_formats_nvenc *>(encoder.platform_formats.get())) {
       result = disp.make_nvenc_encode_device(pix_fmt);

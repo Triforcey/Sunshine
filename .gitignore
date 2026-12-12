@@ -61,3 +61,5 @@ junit.xml
 *.pyc
 .venv/
 venv/
+build-log-*.txt
+test_sunshine.log*

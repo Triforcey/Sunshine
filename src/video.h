@@ -379,28 +379,6 @@ namespace video {
   };
 
   /**
-   * @brief Encoder platform format mappings for the native V4L2 M2M backend.
-   */
-  struct encoder_platform_formats_v4l2m2m: encoder_platform_formats_t {
-    /**
-     * @brief Construct V4L2 M2M platform format mappings.
-     *
-     * @param dev_type Platform memory type (vaapi — the VRAM capture class).
-     * @param pix_fmt_8bit Platform 8-bit pixel format.
-     */
-    encoder_platform_formats_v4l2m2m(
-      const platf::mem_type_e &dev_type,
-      const platf::pix_fmt_e &pix_fmt_8bit
-    ) {
-      encoder_platform_formats_t::dev_type = dev_type;
-      encoder_platform_formats_t::pix_fmt_8bit = pix_fmt_8bit;
-      encoder_platform_formats_t::pix_fmt_10bit = platf::pix_fmt_e::unknown;
-      encoder_platform_formats_t::pix_fmt_yuv444_8bit = platf::pix_fmt_e::unknown;
-      encoder_platform_formats_t::pix_fmt_yuv444_10bit = platf::pix_fmt_e::unknown;
-    }
-  };
-
-  /**
    * @brief Encoder name and feature flags advertised by Sunshine.
    */
   struct encoder_t {
@@ -590,7 +568,6 @@ namespace video {
 
 #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
   extern encoder_t vaapi;
-  extern encoder_t v4l2m2m;  // available for linux — the direct iris path
 #endif
 
 #ifdef __APPLE__
@@ -771,52 +748,6 @@ namespace video {
    * @brief Owning pointer to an encoded packet abstraction.
    */
   using packet_t = std::unique_ptr<packet_raw_t>;
-
-  /**
-   * @brief Native V4L2 M2M encode session.
-   */
-  struct v4l2m2m_encode_session_t: encode_session_t {
-    int convert(platf::img_t &img) override;
-    void request_idr_frame() override;
-    void request_normal_frame() override;
-    void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override;
-
-    std::unique_ptr<platf::v4l2m2m_encode_device_t> encode_device;  ///< Device doing conversion and encode.
-    bool force_idr = false;  ///< Whether the next frame is requested as an IDR.
-
-    /**
-     * @brief Encode the frame most recently supplied via convert().
-     *
-     * @param frame_index Frame index to associate with the encoded output.
-     * @return Encoded frame, or one with empty data on failure.
-     */
-    platf::v4l2m2m_encoded_frame encode_frame(uint64_t frame_index) {
-      auto frame = encode_device->encode_frame(frame_index, force_idr);
-      force_idr = false;
-      return frame;
-    }
-  };
-
-  /**
-   * @brief Create a native V4L2 M2M encode session.
-   *
-   * @param config Video configuration negotiated for this session.
-   * @param encode_device V4L2 M2M encode device.
-   * @return Encode session, or nullptr on failure.
-   */
-  std::unique_ptr<encode_session_t> make_v4l2m2m_encode_session(const config_t &config, std::unique_ptr<platf::v4l2m2m_encode_device_t> encode_device);
-
-  /**
-   * @brief Encode one frame through the native V4L2 M2M encoder.
-   *
-   * @param frame_nr Frame index for this encode round.
-   * @param session Active V4L2 M2M encode session.
-   * @param packets Output queue that receives the encoded packet.
-   * @param channel_data Stream session that receives the encoded packet.
-   * @param frame_timestamp Capture timestamp associated with the encoded frame.
-   * @return 0 when the packet is queued; nonzero on failure.
-   */
-  int encode_v4l2m2m(int64_t frame_nr, v4l2m2m_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp);
 
   /**
    * @brief Raw HDR metadata fields parsed from the display backend.

@@ -874,14 +874,6 @@ namespace wl {
       return std::make_unique<platf::avcodec_encode_device_t>();
     }
 
-    std::unique_ptr<platf::v4l2m2m_encode_device_t> make_v4l2m2m_encode_device(platf::pix_fmt_e pix_fmt) override {
-      auto device = std::make_unique<platf::v4l2m2m_encode_device_t>();
-      if (device->init(width, height, 0, 0)) {
-        return nullptr;
-      }
-      return device;
-    }
-
     /**
      * @brief Populate a fallback image when real capture data is unavailable.
      *
