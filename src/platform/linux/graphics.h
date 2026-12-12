@@ -187,6 +187,34 @@ namespace gl {
     }
 
     /**
+     * @brief Bind textures to the first framebuffer as multiple color
+     * attachments for single-pass multi-target rendering.
+     *
+     * @param it_begin First texture object to attach.
+     * @param it_end One-past-the-end iterator for texture objects to attach.
+     */
+    template<class It>
+    void bind_mrt(It it_begin, It it_end) {
+      if (std::distance(it_begin, it_end) > 4) {
+        BOOST_LOG(warning) << "Too many color attachments to bind"sv;
+        return;
+      }
+
+      GLenum attachments[4];
+      int x = 0;
+      ctx.BindFramebuffer(GL_FRAMEBUFFER, (*this)[0]);
+      std::for_each(it_begin, it_end, [&](auto tex) {
+        ctx.BindTexture(GL_TEXTURE_2D, tex);
+
+        ctx.FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + x, tex, 0);
+        attachments[x] = GL_COLOR_ATTACHMENT0 + x;
+
+        ++x;
+      });
+      ctx.DrawBuffers(x, attachments);
+    }
+
+    /**
      * Copies a part of the framebuffer to texture
      *
      * @param id Framebuffer index to copy from.
@@ -698,7 +726,7 @@ namespace egl {
      * @param fb Framebuffer object to bind or update.
      * @return Conversion status.
      */
-    int convert_nv12(gl::frame_buf_t &fb);
+    int convert_nv12(gl::frame_buf_t &fb, GLuint uv_tex);
 
     // Convert the loaded image into the first three framebuffers
     /**

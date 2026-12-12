@@ -518,7 +518,7 @@ namespace va {
     int convert(platf::img_t &img) override {
       sws.load_ram(img);
 
-      sws.convert_nv12(nv12->buf);
+      sws.convert_nv12(nv12->buf, nv12->tex[1]);
       return 0;
     }
   };
@@ -564,7 +564,7 @@ namespace va {
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0], false);
 
-      sws.convert_nv12(nv12->buf);
+      sws.convert_nv12(nv12->buf, nv12->tex[1]);
 
       auto stat_t2 = std::chrono::steady_clock::now();
 

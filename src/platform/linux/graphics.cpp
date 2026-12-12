@@ -840,11 +840,10 @@ namespace egl {
   void nv12_bind_framebuffers(nv12_t &nv12) {
     constexpr std::array<GLenum, 2> attachments {{GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1}};
 
-    for (size_t x = 0; x < attachments.size(); ++x) {
-      gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, nv12->buf[x]);
-      gl::ctx.DrawBuffers(1, &attachments[x]);
-      gl::ctx.ClearBufferfv(GL_COLOR, 0, x == 0 ? y_black.data() : uv_black.data());
-    }
+    gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, nv12->buf[0]);
+    gl::ctx.DrawBuffers(attachments.size(), attachments.data());
+    gl::ctx.ClearBufferfv(GL_COLOR, 0, y_black.data());
+    gl::ctx.ClearBufferfv(GL_COLOR, 1, uv_black.data());
 
     gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -887,8 +886,8 @@ namespace egl {
       egl_display,
       eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
       eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
-      gl::tex_t::make(2),
-      gl::frame_buf_t::make(2),
+      gl::tex_t::make(3),
+      gl::frame_buf_t::make(1),
       std::move(fds)
     };
 
@@ -908,7 +907,14 @@ namespace egl {
     gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[1]);
     gl::egl_image_target_texture_2d()(GL_TEXTURE_2D, nv12->bg88);
 
-    nv12->buf.bind(std::begin(nv12->tex), std::end(nv12->tex));
+    // Full-size chroma attachment: Adreno clips the raster to the smallest
+    // attachment, so the chroma target must match the luma size. The packed
+    // half-res region is copied into the encoder's UV plane after the draw.
+    gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[2]);
+    gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, GL_RG8, y.width, y.height);
+
+    std::array<GLuint, 2> mrt_textures {{nv12->tex[0], nv12->tex[2]}};
+    nv12->buf.bind_mrt(std::begin(mrt_textures), std::end(mrt_textures));
 
     nv12_bind_framebuffers(nv12);
 
@@ -1010,8 +1016,8 @@ namespace egl {
         .display = EGL_NO_DISPLAY,
         .r8 = EGL_NO_IMAGE,
         .bg88 = EGL_NO_IMAGE,
-        .tex = gl::tex_t::make(2),
-        .buf = gl::frame_buf_t::make(2),
+        .tex = gl::tex_t::make(3),
+        .buf = gl::frame_buf_t::make(1),
       },
     };
 
@@ -1031,15 +1037,17 @@ namespace egl {
       return std::nullopt;
     }
 
-    const std::array<std::tuple<GLint, int, int>, 2> planes {{
+    const std::array<std::tuple<GLint, int, int>, 3> planes {{
       {y_format, width, height},
       {uv_format, width >> fmt_desc->log2_chroma_w, height >> fmt_desc->log2_chroma_h},
+      {uv_format, width, height},  // full-size chroma attachment: Adreno clips the raster to the smallest attachment
     }};
     if (!allocate_target_storage(nv12->tex, planes, storage)) {
       return std::nullopt;
     }
 
-    nv12->buf.bind(std::begin(nv12->tex), std::end(nv12->tex));
+    std::array<GLuint, 2> mrt_textures {{nv12->tex[0], nv12->tex[2]}};
+    nv12->buf.bind_mrt(std::begin(mrt_textures), std::end(mrt_textures));
 
     nv12_bind_framebuffers(nv12);
 
@@ -1146,7 +1154,7 @@ namespace egl {
     sws.cursor_framebuffer = gl::frame_buf_t::make(1);
     sws.cursor_framebuffer.bind(&sws.tex[0], &sws.tex[1]);
 
-    int programCount = is_yuv444 ? 3 : 2;
+    int programCount = is_yuv444 ? 3 : 1;
 
     for (int i = 0; i < programCount; i++) {
       sws.program[i].bind(sws.color_matrix);
@@ -1184,10 +1192,8 @@ namespace egl {
     auto width_i = 1.0f / sws.out_width;
 
     {
-      constexpr std::array<const char *, 5> sources {{
-        SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
-        SUNSHINE_SHADERS_DIR "/ConvertUV.vert",
-        SUNSHINE_SHADERS_DIR "/ConvertY.frag",
+      constexpr std::array<const char *, 3> sources {{
+        SUNSHINE_SHADERS_DIR "/ConvertNV12.frag",
         SUNSHINE_SHADERS_DIR "/Scene.vert",
         SUNSHINE_SHADERS_DIR "/Scene.frag",
       }};
@@ -1217,7 +1223,7 @@ namespace egl {
         return std::nullopt;
       }
 
-      auto program = gl::program_t::link(compiled_sources[3].left(), compiled_sources[4].left());
+      auto program = gl::program_t::link(compiled_sources[1].left(), compiled_sources[2].left());
       if (program.has_right()) {
         BOOST_LOG(error) << "GL linker: "sv << program.right();
         return std::nullopt;
@@ -1232,26 +1238,17 @@ namespace egl {
         return std::nullopt;
       }
 
-      // UV - shader
-      sws.program[1] = std::move(program.left());
-
-      program = gl::program_t::link(compiled_sources[3].left(), compiled_sources[2].left());
-      if (program.has_right()) {
-        BOOST_LOG(error) << "GL linker: "sv << program.right();
-        return std::nullopt;
-      }
-
-      // Y - shader
+      // Merged NV12 - shader: one pass writes both planes via MRT
       sws.program[0] = std::move(program.left());
     }
 
-    auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[1].handle(), "width_i");
+    auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[0].handle(), "width_i");
     if (loc_width_i < 0) {
       BOOST_LOG(error) << "Couldn't find uniform [width_i]"sv;
       return std::nullopt;
     }
 
-    gl::ctx.UseProgram(sws.program[1].handle());
+    gl::ctx.UseProgram(sws.program[0].handle());
     gl::ctx.Uniform1fv(loc_width_i, 1, &width_i);
 
     auto color_p = video::color_vectors_from_colorspace({video::colorspace_e::rec601, false, 8}, true);
@@ -1382,7 +1379,7 @@ namespace egl {
     if (is_yuv444) {
       return convert_yuv444(fb);
     }
-    return convert_nv12(fb);
+    return convert_nv12(fb, 0);
   }
 
   std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format, bool is_yuv444) {
@@ -1513,19 +1510,38 @@ namespace egl {
     return 0;
   }
 
-  int sws_t::convert_nv12(gl::frame_buf_t &fb) {
+  int sws_t::convert_nv12(gl::frame_buf_t &fb, GLuint uv_tex) {
     gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
 
-    std::array<GLenum, 2> attachments {
+    constexpr std::array<GLenum, 2> attachments {
       GL_COLOR_ATTACHMENT0,
       GL_COLOR_ATTACHMENT1
     };
 
-    int attachmentsCount = attachments.size();
+    // Single-pass MRT: one draw writes both planes, one gmem resolve.
+    gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+    gl::ctx.DrawBuffers(attachments.size(), attachments.data());
 
-    int drawBuffers = draw_programs_to_buffers(attachments.data(), fb, attachmentsCount, false);
-    if (drawBuffers < 0) {
+#ifndef NDEBUG
+    auto status = gl::ctx.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+      BOOST_LOG(error) << "NV12 MRT: CheckFramebufferStatus() --> [0x"sv << util::hex(status).to_string_view() << ']';
       return -1;
+    }
+#endif
+
+    gl::ctx.UseProgram(program[0].handle());
+    gl::ctx.Viewport(offsetX, offsetY, out_width, out_height);
+    gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
+
+    if (uv_tex) {
+      // Adreno clips the raster to the smallest attachment, so chroma rendered
+      // into a full-size temp attachment; pack the half-res region into the
+      // encoder's UV plane. GPU-internal copy, no CPU involvement.
+      gl::ctx.ReadBuffer(GL_COLOR_ATTACHMENT1);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, uv_tex);
+      gl::ctx.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, out_width / 2, out_height / 2);
+      gl::ctx.ReadBuffer(GL_COLOR_ATTACHMENT0);
     }
 
     gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
