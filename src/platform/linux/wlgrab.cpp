@@ -358,13 +358,6 @@ namespace wl {
       }
 
       mem_type = hwdevice_type;
-      // Prefer linear capture for VA-API on Adreno: matches the cross-GPU CUDA
-      // intent (vendor-tiled buffers are import-hostile) and keeps the capture
-      // path independent of compositor-advertised vendor modifiers. Must live
-      // outside SUNSHINE_BUILD_CUDA (builds without CUDA never see it).
-      if (mem_type == platf::mem_type_e::vaapi) {
-        prefer_linear_capture = true;
-      }
       BOOST_LOG(info) << "[wlgrab] init mem_type="sv << (int) mem_type << " prefer_linear="sv << (prefer_linear_capture ? 1 : 0);
 #ifdef SUNSHINE_BUILD_CUDA
       // Cross-GPU NVENC cannot import tiled dmabufs, so resolve once here whether capture
