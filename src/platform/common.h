@@ -729,6 +729,68 @@ namespace platf {
   };
 
   /**
+   * @brief A single encoded frame produced by the native V4L2 M2M encoder.
+   */
+  struct v4l2m2m_encoded_frame {
+    std::vector<uint8_t> data;  ///< Annex-B elementary stream for exactly one frame.
+    uint64_t frame_index = 0;  ///< Frame index the data corresponds to.
+    bool idr = false;  ///< Whether the frame is an IDR frame.
+  };
+
+  /**
+   * @brief Native V4L2 M2M encode device state.
+   *
+   * Converts the captured DMA-BUF to NV12 with the EGL pipeline into a GBM
+   * ring and feeds the ring's plane fds to the encoder's OUTPUT queue with
+   * V4L2_MEMORY_DMABUF. Buffer sizes come from the driver, not guesses.
+   */
+  struct v4l2m2m_encode_device_t: encode_device_t {
+    /**
+     * @brief Initialize the EGL pipeline and the GBM buffer ring.
+     *
+     * @param in_width Source frame width in pixels.
+     * @param in_height Source frame height in pixels.
+     * @param in_offset_x Horizontal offset in physical pixels.
+     * @param in_offset_y Vertical offset in physical pixels.
+     * @return 0 on success; nonzero on failure.
+     */
+    int init(int in_width, int in_height, int in_offset_x, int in_offset_y);
+
+    /**
+     * @brief Convert a captured frame into NV12 on the GPU.
+     *
+     * @param img Image or frame object to read from or populate.
+     * @return Conversion status.
+     */
+    int convert(platf::img_t &img) override;
+
+    /**
+     * @brief Initialize the encoder for the client stream configuration.
+     *
+     * @param bitrate_kbps Target bitrate in kilobits per second.
+     * @param colorspace Colorimetry information used for conversion or encoding.
+     * @return True when the backend successfully completes the requested action.
+     */
+    bool init_encoder(int bitrate_kbps, const video::sunshine_colorspace_t &colorspace);
+
+    /**
+     * @brief Encode the frame most recently supplied via convert().
+     *
+     * @param frame_index Frame index to associate with the encoded output.
+     * @param force_idr Whether the frame must be encoded as an IDR frame.
+     * @return Encoded frame, or one with empty data on failure.
+     */
+    v4l2m2m_encoded_frame encode_frame(uint64_t frame_index, bool force_idr);
+
+    ~v4l2m2m_encode_device_t() override;
+
+    v4l2m2m_encode_device_t() noexcept;
+
+    struct impl_t;  // defined in the Linux backend
+    std::unique_ptr<impl_t> impl;  // EGL pipeline, GBM ring, V4L2 device.
+  };
+
+  /**
    * @brief Enumerates supported capture options.
    */
   enum class capture_e : int {
@@ -800,6 +862,16 @@ namespace platf {
      * @return Constructed AVCodec encode device object.
      */
     virtual std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) {
+      return nullptr;
+    }
+
+    /**
+     * @brief Construct a native V4L2 M2M encode device.
+     *
+     * @param pix_fmt Platform pixel format requested for the encoder.
+     * @return Constructed V4L2 M2M encode device, or null when unavailable.
+     */
+    virtual std::unique_ptr<v4l2m2m_encode_device_t> make_v4l2m2m_encode_device(pix_fmt_e pix_fmt) {
       return nullptr;
     }
 

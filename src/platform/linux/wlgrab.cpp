@@ -763,6 +763,9 @@ namespace wl {
    */
   class wlr_vram_t: public wlr_t {
   public:
+    std::uint64_t stat_frames = 0;  ///< Frames aggregated into the current per-frame stat window.
+    std::uint64_t stat_snapshot_us = 0;  ///< Microseconds spent acquiring capture frames in the window.
+
     /**
      * @brief Capture a display frame into the provided image object.
      *
@@ -773,6 +776,8 @@ namespace wl {
      * @return Capture status reported to the streaming pipeline.
      */
     platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) override {
+      auto stat_t0 = std::chrono::steady_clock::now();
+
       // For vulkan, use intersected modifiers; for others, pass nullptr (use compositor modifiers)
       const std::map<std::uint32_t, std::vector<std::uint64_t>> *mods = intersected_modifiers.empty() ? nullptr : &intersected_modifiers;
       auto status = wlr_t::acquire_frame(pull_free_image_cb, img_out, timeout, cursor, mods);
@@ -807,6 +812,16 @@ namespace wl {
 
       // Prevent dmabuf from closing the file descriptors.
       current_frame->sd.fds.fill(-1);
+
+      // One line per ~120 frames: the capture-side wall time (screencopy wait
+      // plus the compositor's copy) that the vaapi convert timing does not
+      // cover — together the two lines form the per-frame budget split.
+      stat_snapshot_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stat_t0).count();
+      if (++stat_frames >= 120) {
+        BOOST_LOG(info) << "[wlgrab] per-frame µs: snapshot="sv << (stat_snapshot_us / stat_frames);
+        stat_frames = 0;
+        stat_snapshot_us = 0;
+      }
 
       return platf::capture_e::ok;
     }
@@ -857,6 +872,14 @@ namespace wl {
 #endif
 
       return std::make_unique<platf::avcodec_encode_device_t>();
+    }
+
+    std::unique_ptr<platf::v4l2m2m_encode_device_t> make_v4l2m2m_encode_device(platf::pix_fmt_e pix_fmt) override {
+      auto device = std::make_unique<platf::v4l2m2m_encode_device_t>();
+      if (device->init(width, height, 0, 0)) {
+        return nullptr;
+      }
+      return device;
     }
 
     /**
