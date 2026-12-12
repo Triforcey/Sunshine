@@ -3385,11 +3385,35 @@ namespace video {
       }
     }
 
+    // Some encoders lead their stream with codec headers as a separate packet
+    // before the first IDR frame — FFmpeg's V4L2 M2M wrapper forces separate
+    // header mode, and the X1E's iris encoder follows it. Validate SPS on the
+    // first packet (where the headers live either way), then scan a small
+    // window for the IDR instead of demanding it in the very first packet.
+    // Encoders that join headers with the IDR still pass on the first one.
+    constexpr auto idr_scan_limit = 4;
+
     auto packet = packets->pop();
     if (!packet->is_idr()) {
-      BOOST_LOG(error) << "First packet type is not an IDR frame"sv;
+      bool idr_found = false;
+      for (int scanned = 1; scanned < idr_scan_limit && !idr_found; ++scanned) {
+        while (!packets->peek()) {
+          if (encode(1, *session, packets, nullptr, {})) {
+            return -1;
+          }
+        }
 
-      return -1;
+        auto next_packet = packets->pop();
+        if (next_packet->is_idr()) {
+          idr_found = true;
+        }
+      }
+
+      if (!idr_found) {
+        BOOST_LOG(error) << "First packet was not an IDR frame and none followed within the scan window"sv;
+
+        return -1;
+      }
     }
 
     int flag = 0;
